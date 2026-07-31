@@ -6,9 +6,10 @@ import { getAgent } from "@/lib/agents";
 import { cn } from "@/lib/cn";
 import {
   listCodexModels, listOllamaModels, testOpenAICompat,
-  DEFAULT_OPENAI_COMPAT,
+  DEFAULT_OPENAI_COMPAT, MINIMAX_ENDPOINTS, MINIMAX_MODELS,
   type CodexModel, type OllamaModel, type SummarizerBackend,
-  type OpenAICompatConfig,
+  type OpenAICompatConfig, type OpenAICompatProtocol,
+  type OpenAICompatProvider, type OpenAICompatRegion,
 } from "@/lib/summarizer";
 
 interface BackendPickerProps {
@@ -263,8 +264,43 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
+  const effective = { ...DEFAULT_OPENAI_COMPAT, ...config };
+  const isMiniMax = effective.provider === "minimax";
+  const selectedMiniMaxModel = model && MINIMAX_MODELS.some((item) => item.id === model)
+    ? model
+    : MINIMAX_MODELS[0].id;
+  const resolvedEndpoint = isMiniMax
+    ? MINIMAX_ENDPOINTS[effective.region][effective.protocol]
+    : effective.endpoint;
+
   const set = <K extends keyof OpenAICompatConfig>(key: K, value: OpenAICompatConfig[K]) =>
-    onChange?.({ ...config, [key]: value });
+    onChange?.({ ...effective, [key]: value });
+
+  const selectProvider = (provider: OpenAICompatProvider) => {
+    if (provider === "minimax") {
+      const endpoint = MINIMAX_ENDPOINTS[effective.region][effective.protocol];
+      onChange?.({ ...effective, provider, endpoint });
+      if (!MINIMAX_MODELS.some((item) => item.id === model)) {
+        onModelChange?.(MINIMAX_MODELS[0].id);
+      }
+      return;
+    }
+    onChange?.({
+      ...effective,
+      provider,
+      endpoint: DEFAULT_OPENAI_COMPAT.endpoint,
+      protocol: "openai",
+    });
+    onModelChange?.(null);
+  };
+
+  const setMiniMaxRoute = (region: OpenAICompatRegion, protocol: OpenAICompatProtocol) =>
+    onChange?.({
+      ...effective,
+      region,
+      protocol,
+      endpoint: MINIMAX_ENDPOINTS[region][protocol],
+    });
 
   const num = (key: keyof OpenAICompatConfig, label: string, step = "0.05") => (
     <div>
@@ -272,7 +308,7 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
       <input
         type="number"
         step={step}
-        value={config[key] as number}
+        value={effective[key] as number}
         onChange={(e) => set(key, (e.target.value === "" ? 0 : Number(e.target.value)) as never)}
         className={FIELD_CLS}
       />
@@ -283,7 +319,7 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
     setTesting(true);
     setResult(null);
     try {
-      const r = await testOpenAICompat(model, config);
+      const r = await testOpenAICompat(model, effective);
       setResult(
         r.ok
           ? { ok: true, msg: `Connected — server replied "${(r.sample || "").trim().slice(0, 60)}"` }
@@ -301,45 +337,124 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
   return (
     <div className="mt-2 ml-11 mr-1 space-y-3">
       <div>
-        <label className={LABEL_CLS}>Endpoint</label>
-        <input
-          type="text"
-          spellCheck={false}
-          placeholder="http://localhost:8080/v1"
-          value={config.endpoint}
-          onChange={(e) => set("endpoint", e.target.value)}
+        <label className={LABEL_CLS}>Provider preset</label>
+        <select
+          value={effective.provider}
+          onChange={(e) => selectProvider(e.target.value as OpenAICompatProvider)}
           className={FIELD_CLS}
-        />
-        <p className="text-[10.5px] text-[var(--tt-fg-dim)] mt-1.5">
-          Base URL of any OpenAI-compatible server (llama.cpp, vLLM, LM Studio, LocalAI…).
-          We POST to <code className="font-mono">/chat/completions</code> under it.
-        </p>
+        >
+          <option value="custom">Custom endpoint</option>
+          <option value="minimax">MiniMax</option>
+        </select>
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
-        <div>
-          <label className={LABEL_CLS}>Model</label>
-          <input
-            type="text"
-            spellCheck={false}
-            placeholder="server model id"
-            value={model ?? ""}
-            onChange={(e) => onModelChange?.(e.target.value || null)}
-            className={FIELD_CLS}
-          />
+      {isMiniMax ? (
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className={LABEL_CLS}>Region</label>
+              <select
+                value={effective.region}
+                onChange={(e) => setMiniMaxRoute(
+                  e.target.value as OpenAICompatRegion,
+                  effective.protocol,
+                )}
+                className={FIELD_CLS}
+              >
+                <option value="global_en">Global</option>
+                <option value="cn_zh">China</option>
+              </select>
+            </div>
+            <div>
+              <label className={LABEL_CLS}>Protocol</label>
+              <select
+                value={effective.protocol}
+                onChange={(e) => setMiniMaxRoute(
+                  effective.region,
+                  e.target.value as OpenAICompatProtocol,
+                )}
+                className={FIELD_CLS}
+              >
+                <option value="openai">OpenAI-compatible</option>
+                <option value="anthropic">Anthropic-compatible</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className={LABEL_CLS}>Endpoint</label>
+            <input
+              type="text"
+              readOnly
+              value={resolvedEndpoint}
+              className={`${FIELD_CLS} text-[var(--tt-fg-dim)]`}
+            />
+          </div>
+
+          <div>
+            <label className={LABEL_CLS}>Model</label>
+            <select
+              value={selectedMiniMaxModel}
+              onChange={(e) => onModelChange?.(e.target.value)}
+              className={FIELD_CLS}
+            >
+              {MINIMAX_MODELS.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id} · {item.contextWindow.toLocaleString()} context
+                </option>
+              ))}
+            </select>
+          </div>
+        </>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className={LABEL_CLS}>Endpoint</label>
+            <input
+              type="text"
+              spellCheck={false}
+              placeholder="http://localhost:8080/v1"
+              value={effective.endpoint}
+              onChange={(e) => set("endpoint", e.target.value)}
+              className={FIELD_CLS}
+            />
+          </div>
+          <div>
+            <label className={LABEL_CLS}>Model</label>
+            <input
+              type="text"
+              spellCheck={false}
+              placeholder="server model id"
+              value={model ?? ""}
+              onChange={(e) => onModelChange?.(e.target.value || null)}
+              className={FIELD_CLS}
+            />
+          </div>
         </div>
-        <div>
-          <label className={LABEL_CLS}>API key (optional)</label>
-          <input
-            type="password"
-            autoComplete="off"
-            placeholder="sk-… (blank if unused)"
-            value={config.api_key}
-            onChange={(e) => set("api_key", e.target.value)}
-            className={FIELD_CLS}
-          />
-        </div>
+      )}
+
+      <div>
+        <label className={LABEL_CLS}>API key (optional)</label>
+        <input
+          type="password"
+          autoComplete="off"
+          placeholder="Leave blank if unused"
+          value={effective.api_key}
+          onChange={(e) => set("api_key", e.target.value)}
+          className={FIELD_CLS}
+        />
+        {isMiniMax && (
+          <p className="text-[10.5px] text-[var(--tt-fg-dim)] mt-1.5">
+            The selected region and protocol determine the endpoint automatically.
+          </p>
+        )}
       </div>
+
+      {!isMiniMax && (
+        <p className="text-[10.5px] text-[var(--tt-fg-dim)] -mt-1">
+          We POST to <code className="font-mono">/chat/completions</code> under this base URL.
+        </p>
+      )}
 
       <button
         type="button"
@@ -355,24 +470,29 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
             {num("max_tokens", "Max tokens", "1")}
             {num("temperature", "Temperature")}
             {num("top_p", "Top P")}
-            {num("top_k", "Top K", "1")}
-            {num("min_p", "Min P")}
-            {num("presence_penalty", "Presence penalty")}
-            {num("repetition_penalty", "Repetition penalty")}
+            {!isMiniMax && num("top_k", "Top K", "1")}
+            {!isMiniMax && num("min_p", "Min P")}
+            {!isMiniMax && num("presence_penalty", "Presence penalty")}
+            {!isMiniMax && num("repetition_penalty", "Repetition penalty")}
           </div>
           <label className="flex items-center gap-2 text-[12px] text-[var(--tt-fg)] cursor-pointer">
             <input
               type="checkbox"
-              checked={config.enable_thinking}
+              checked={
+                isMiniMax && selectedMiniMaxModel === "MiniMax-M2.7"
+                  ? true
+                  : effective.enable_thinking
+              }
+              disabled={isMiniMax && selectedMiniMaxModel === "MiniMax-M2.7"}
               onChange={(e) => set("enable_thinking", e.target.checked)}
               className="h-3.5 w-3.5 accent-[var(--tt-brand)]"
             />
-            Enable thinking (reasoning models — Qwen3 / vLLM)
+            {isMiniMax
+              ? selectedMiniMaxModel === "MiniMax-M2.7"
+                ? "Thinking is always enabled for MiniMax-M2.7"
+                : "Enable adaptive thinking for MiniMax-M3"
+              : "Enable thinking"}
           </label>
-          <p className="text-[10.5px] text-[var(--tt-fg-dim)]">
-            Top-K / Min-P / Repetition penalty are non-OpenAI extras; local servers
-            honor them and others ignore them.
-          </p>
         </div>
       )}
 
@@ -380,7 +500,7 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
         <button
           type="button"
           onClick={runTest}
-          disabled={testing || !config.endpoint}
+          disabled={testing || !resolvedEndpoint}
           className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--tt-border-strong)] bg-[var(--tt-panel)] text-[12px] font-medium text-[var(--tt-fg)] hover:bg-[var(--tt-sunken)] disabled:opacity-50 transition-colors"
         >
           {testing ? <Loader2 size={12} className="animate-spin" /> : <Plug size={12} />}

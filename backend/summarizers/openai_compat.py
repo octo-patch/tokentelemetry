@@ -33,6 +33,19 @@ _DEFAULT_ENDPOINT = "http://localhost:8080/v1"
 # Local inference can be slow; override via env for heavy models / cold loads.
 _DEFAULT_TIMEOUT = int(os.environ.get("TT_OPENAI_COMPAT_TIMEOUT", "120"))
 
+MINIMAX_MODEL_IDS = ("MiniMax-M3", "MiniMax-M2.7")
+MINIMAX_DEFAULT_MODEL = "MiniMax-M3"
+MINIMAX_ENDPOINTS = {
+    "global_en": {
+        "openai": "https://api.minimax.io/v1",
+        "anthropic": "https://api.minimax.io/anthropic",
+    },
+    "cn_zh": {
+        "openai": "https://api.minimaxi.com/v1",
+        "anthropic": "https://api.minimaxi.com/anthropic",
+    },
+}
+
 # stdlib urllib otherwise sends "User-Agent: Python-urllib/3.x". Cloudflare —
 # which fronts hosted gateways like Groq / OpenRouter — keeps a denylist of known
 # automation signatures (Python-urllib, python-requests, curl, Go-http-client…)
@@ -71,6 +84,9 @@ def default_config() -> Dict[str, Any]:
     """
     return {
         "endpoint": _DEFAULT_ENDPOINT,
+        "provider": "custom",
+        "region": "global_en",
+        "protocol": "openai",
         "api_key": "",
         "max_tokens": 512,
         "temperature": 0.7,
@@ -97,8 +113,26 @@ class OpenAICompatSummarizer(BaseSummarizer):
         # Model id is carried at the top level of summarizer.json (reusing the
         # existing per-backend model plumbing), but accept it from the sub-cfg
         # too for the standalone test endpoint.
+        self.provider = str(cfg.get("provider") or "custom").strip().lower()
+        self.region = str(cfg.get("region") or "global_en").strip()
+        self.protocol = str(cfg.get("protocol") or "openai").strip().lower()
+        if self.provider not in ("custom", "minimax"):
+            raise SummarizerError(f"unsupported HTTP summarizer provider: {self.provider!r}")
+        if self.protocol not in ("openai", "anthropic"):
+            raise SummarizerError(f"unsupported HTTP summarizer protocol: {self.protocol!r}")
         self._model = model or cfg.get("model")
-        self.endpoint = str(cfg.get("endpoint") or _DEFAULT_ENDPOINT).rstrip("/")
+        if self.provider == "minimax":
+            if self.region not in MINIMAX_ENDPOINTS:
+                raise SummarizerError(f"unsupported MiniMax region: {self.region!r}")
+            if not self._model:
+                self._model = MINIMAX_DEFAULT_MODEL
+            if self._model not in MINIMAX_MODEL_IDS:
+                raise SummarizerError(
+                    f"unsupported MiniMax model: {self._model!r}"
+                )
+            self.endpoint = MINIMAX_ENDPOINTS[self.region][self.protocol]
+        else:
+            self.endpoint = str(cfg.get("endpoint") or _DEFAULT_ENDPOINT).rstrip("/")
         # SSRF guard: only allow http(s) endpoints. Blocks file://, gopher://,
         # data:// etc. that could turn the "test connection" probe into a
         # local-file read or scheme-exfil vector. The remote-auth gate already
@@ -137,6 +171,13 @@ class OpenAICompatSummarizer(BaseSummarizer):
             "presence_penalty": self.presence_penalty,
             "stream": False,
         }
+        if self.provider == "minimax":
+            body.pop("presence_penalty")
+            if include_extensions and self._model == "MiniMax-M3":
+                body["thinking"] = {
+                    "type": "adaptive" if self.enable_thinking else "disabled"
+                }
+            return body
         if include_extensions:
             # Non-OpenAI sampling knobs. llama.cpp / vLLM read these at the top
             # level and honour them; strict gateways reject unknown properties
@@ -152,8 +193,32 @@ class OpenAICompatSummarizer(BaseSummarizer):
                 body["chat_template_kwargs"] = {"enable_thinking": True}
         return body
 
+    def _anthropic_payload(self, prompt: str, *, include_extensions: bool) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "model": self._model or "default",
+            "max_tokens": self.max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+        }
+        if include_extensions and self.provider == "minimax" and self._model == "MiniMax-M3":
+            body["thinking"] = {
+                "type": "adaptive" if self.enable_thinking else "disabled"
+            }
+        return body
+
     def summarize(self, prompt: str, *, timeout: Optional[int] = None) -> str:
         tmo = timeout if timeout is not None else _DEFAULT_TIMEOUT
+        if self.protocol == "anthropic":
+            url = f"{self.endpoint}/v1/messages"
+            try:
+                raw = self._post(url, self._anthropic_payload(prompt, include_extensions=True), tmo)
+            except _BadRequest:
+                try:
+                    raw = self._post(url, self._anthropic_payload(prompt, include_extensions=False), tmo)
+                except _BadRequest as e:
+                    raise SummarizerError(f"HTTP 400 from {url}: {e.detail}") from e
+            return _extract_anthropic_text(raw, url)
         url = f"{self.endpoint}/chat/completions"
         # Try the full payload (with non-OpenAI extras) first. If a strict server
         # rejects an unknown property with 400, retry once with an OpenAI-only
@@ -239,6 +304,35 @@ def _extract_text(raw: str, url: str) -> str:
             return content
 
     # Surface an upstream error object if the server returned one.
+    err = doc.get("error")
+    if err:
+        emsg = err.get("message") if isinstance(err, dict) else str(err)
+        raise SummarizerError(f"server error: {emsg}")
+
+    raise SummarizerError(f"{url} produced no output")
+
+
+def _extract_anthropic_text(raw: str, url: str) -> str:
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise SummarizerError(f"non-JSON response from {url}: {raw[:300]}") from e
+
+    content = doc.get("content") or []
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    else:
+        text = ""
+    text = _THINK_RE.sub("", text).strip()
+    if text:
+        return text
+
     err = doc.get("error")
     if err:
         emsg = err.get("message") if isinstance(err, dict) else str(err)

@@ -9226,10 +9226,10 @@ async def list_codex_models():
 
 @app.post("/summarizer/openai-compat/test")
 async def test_openai_compat(cfg: dict = Body(...)):
-    """Ping the configured OpenAI-compatible endpoint with a trivial prompt so
-    the settings UI can confirm the server is reachable before saving. Accepts
-    the same shape as the config (top-level ``model`` + ``openai_compat`` block,
-    or a bare openai_compat dict)."""
+    """Ping the configured HTTP endpoint with a trivial prompt so the settings
+    UI can confirm the selected protocol and region before saving. Accepts the
+    same shape as the config (top-level ``model`` + ``openai_compat`` block, or a
+    bare openai_compat dict)."""
     from summarizers.openai_compat import OpenAICompatSummarizer
     from summarizers.errors import classify as _classify_err
 

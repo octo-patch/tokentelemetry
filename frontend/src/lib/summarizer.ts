@@ -10,11 +10,18 @@ export interface SummarizerBackend {
 }
 
 /**
- * Tuning for the openai_compat backend — POSTed to any server speaking the
- * OpenAI /v1/chat/completions API. Mirrors the backend default_config().
+ * Tuning for the openai_compat backend, including MiniMax protocol and region
+ * routing. Mirrors the backend default_config().
  */
+export type OpenAICompatProvider = "custom" | "minimax";
+export type OpenAICompatRegion = "global_en" | "cn_zh";
+export type OpenAICompatProtocol = "openai" | "anthropic";
+
 export interface OpenAICompatConfig {
   endpoint: string;
+  provider: OpenAICompatProvider;
+  region: OpenAICompatRegion;
+  protocol: OpenAICompatProtocol;
   /** Optional bearer token; most local servers ignore it. */
   api_key: string;
   max_tokens: number;
@@ -27,8 +34,30 @@ export interface OpenAICompatConfig {
   enable_thinking: boolean;
 }
 
+export const MINIMAX_MODELS = [
+  { id: "MiniMax-M3", contextWindow: 1_000_000 },
+  { id: "MiniMax-M2.7", contextWindow: 204_800 },
+] as const;
+
+export const MINIMAX_ENDPOINTS: Record<
+  OpenAICompatRegion,
+  Record<OpenAICompatProtocol, string>
+> = {
+  global_en: {
+    openai: "https://api.minimax.io/v1",
+    anthropic: "https://api.minimax.io/anthropic",
+  },
+  cn_zh: {
+    openai: "https://api.minimaxi.com/v1",
+    anthropic: "https://api.minimaxi.com/anthropic",
+  },
+};
+
 export const DEFAULT_OPENAI_COMPAT: OpenAICompatConfig = {
   endpoint: "http://localhost:8080/v1",
+  provider: "custom",
+  region: "global_en",
+  protocol: "openai",
   api_key: "",
   max_tokens: 512,
   temperature: 0.7,
@@ -136,7 +165,7 @@ export interface OpenAICompatTestResult {
   error_info?: SummaryErrorInfo | null;
 }
 
-/** Ping the configured OpenAI-compatible endpoint to confirm it's reachable. */
+/** Ping the configured HTTP endpoint to confirm it is reachable. */
 export const testOpenAICompat = (model: string | null, openai_compat: OpenAICompatConfig) =>
   api<OpenAICompatTestResult>("/summarizer/openai-compat/test", {
     method: "POST",

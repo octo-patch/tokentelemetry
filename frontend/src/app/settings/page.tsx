@@ -89,11 +89,14 @@ export default function SettingsPage() {
     Promise.all([getSummarizerConfig(), getAvailableBackends()])
       .then(([cfg, list]) => {
         if (cancelled) return;
-        setConfig(cfg);
+        const openaiCompatConfig = cfg.openai_compat
+          ? { ...DEFAULT_OPENAI_COMPAT, ...cfg.openai_compat }
+          : undefined;
+        setConfig({ ...cfg, ...(openaiCompatConfig ? { openai_compat: openaiCompatConfig } : {}) });
         setBackends(list);
         setSelected(cfg.enabled ? cfg.backend : null);
         setModel(cfg.model);
-        if (cfg.openai_compat) setOpenaiCompat(cfg.openai_compat);
+        if (openaiCompatConfig) setOpenaiCompat(openaiCompatConfig);
         setLoading(false);
       })
       .catch((e) => {
